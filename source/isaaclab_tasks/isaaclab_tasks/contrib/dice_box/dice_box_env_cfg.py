@@ -122,7 +122,9 @@ LEROBOT_TO_MODEL_OFFSET_DEG: dict[str, float] = {
 LeRobot puts 0 deg at the middle of each joint's calibrated range; the model's 0 is the homing pose (raw
 2047). So model deg = (raw - 2047) * 360 / 4095 = LeRobot deg + (mid - 2047) * 360 / 4095. Checked on
 2026-12-10 by overlaying the real cameras with the follower at rest and with the wrist hanging down.
-The gripper is in LeRobot's 0..100 range; raw 1781 (closed, -23 deg) is below the model's -10 deg limit.
+The gripper is in LeRobot's 0..100 range: convert it to raw, then (raw - 2047) * 360 / 4095. The real closed
+gripper (raw 1781, -23 deg) is below the model's -10 deg limit; clamp it to -10 deg when passing real values to the
+simulation. The model's range is kept as is, since a wider one lets the jaws pass into each other.
 """
 
 REAL_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
