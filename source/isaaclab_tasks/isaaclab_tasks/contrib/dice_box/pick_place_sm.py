@@ -1,0 +1,318 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Scripted pick-and-place for the SO-101 dice-in-box task.
+
+The tool point (``gripper/gripperframe``) follows timed Cartesian waypoints with the ``wrist_roll`` axis pointing
+straight down, solved every control step with damped least squares on the gripper Jacobian and integrated on the
+joint command (which takes out the sag of the position controllers under gravity). With the roll axis vertical,
+``wrist_roll`` turns the jaws about it, so the jaws are lined up with the die faces (die yaw modulo 90 deg).
+
+Sequence: rest -> ready -> above the die -> down -> close -> lift -> above the box -> hold -> open -> rest.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import torch
+
+from isaaclab.utils.math import quat_apply
+
+from .dice_box_env_cfg import BOX_CENTER, BOX_RELEASE_TCP_HEIGHT, BOX_SIZE, DIE_SIZE, MAT_SIZE
+
+if TYPE_CHECKING:
+    from isaaclab.envs import ManagerBasedRLEnv
+
+GRIPPER_CLOSED = math.radians(-10.0)
+"""Gripper target when grasping: the model's lower limit (real values below it are clamped to it as well)."""
+
+
+@dataclass
+class PickPlaceTiming:
+    """Duration [s] of each phase."""
+
+    rest: float = 0.5
+    to_ready: float = 2.0
+    to_above_die: float = 2.0
+    descend: float = 1.5
+    close: float = 1.0
+    lift: float = 1.5
+    to_above_box: float = 2.5
+    hold_above_box: float = 0.5
+    open: float = 1.0
+    to_rest: float = 2.5
+    settle: float = 1.0
+
+    def phases(self) -> list[tuple[str, float]]:
+        return [(name, getattr(self, name)) for name in self.__dataclass_fields__]
+
+
+@dataclass
+class PickPlaceCfg:
+    """Waypoints and gripper targets."""
+
+    timing: PickPlaceTiming = field(default_factory=PickPlaceTiming)
+    gripper_open: float = math.radians(45.0)
+    """Gripper target while approaching and releasing [rad]."""
+    gripper_closed: float = GRIPPER_CLOSED
+    hover_height: float = 0.08
+    """Tool point height above the die center before descending [m]."""
+    grasp_offset: float = 0.002
+    """Tool point height relative to the die center when closing [m].
+
+    The tool point sits about 6 mm above the jaw tips. At 2 mm the closed tips are 4 to 5 mm below the die
+    center, so the jaws hold about three quarters of the die's height, and the open moving jaw stays about
+    2 mm above the mat (it touches the mat at 0 mm). 16 of 16 dice were grasped at 2 mm on 2026-12-10.
+    """
+    grasp_lateral: float = -0.0175
+    """Tool point shift from the die center along the jaw closing direction when closing [m].
+
+    The tool point (``gripperframe``) is not midway between the open jaws. Shifts of -10 to -25 mm all grasped
+    16 of 16 dice on 2026-12-10; this is the middle of that range.
+    """
+    lift_height: float = BOX_RELEASE_TCP_HEIGHT
+    """Tool point height after lifting [m] (same as the release height)."""
+    release_height: float = BOX_RELEASE_TCP_HEIGHT
+    """Tool point height when opening above the box [m]: 10 cm above the mat."""
+    ready_pos: tuple[float, float, float] = (0.19, 0.0, BOX_RELEASE_TCP_HEIGHT)
+    """Tool point position of the ready pose, reached in joint space from rest."""
+    transport_orientation_weight: float = 0.1
+    """Weight of the tool-down and jaw-yaw errors while carrying the die to the box and releasing it."""
+    damping: float = 0.05
+    max_joint_step: float = 0.1
+
+
+def smoothstep(s: torch.Tensor) -> torch.Tensor:
+    s = s.clamp(0.0, 1.0)
+    return s * s * (3.0 - 2.0 * s)
+
+
+def wrap_quarter_turn(angle: torch.Tensor) -> torch.Tensor:
+    """Wrap angles into [-pi/4, pi/4) (the die looks the same every 90 deg about the vertical)."""
+    return torch.remainder(angle + math.pi / 4, math.pi / 2) - math.pi / 4
+
+
+class DiceBoxPickPlace:
+    """Timed scripted policy for all environments of :class:`SO101DiceBoxEnvCfg` (absolute joint actions)."""
+
+    def __init__(self, env: ManagerBasedRLEnv, cfg: PickPlaceCfg | None = None):
+        self.env = env
+        self.cfg = cfg or PickPlaceCfg()
+        self.robot = env.scene["robot"]
+        self.die = env.scene["die"]
+        self.device = env.device
+        self.dt = env.step_dt
+        self.num_envs = env.num_envs
+
+        self.gripper_body = self.robot.body_names.index("gripper")
+        self.jaw_body = self.robot.body_names.index("moving_jaw_so101_v1")
+        self.jacobian_body = self.gripper_body - 1 if self.robot.is_fixed_base else self.gripper_body
+        self.arm_ids = [self.robot.joint_names.index(n) for n in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")]
+        self.gripper_id = self.robot.joint_names.index("gripper")
+        self.tcp_local = torch.tensor(self._tcp_offset(), device=self.device)
+        self.down = torch.tensor([0.0, 0.0, -1.0], device=self.device)
+
+        self.phase_names = [name for name, _ in self.cfg.timing.phases()]
+        ends = torch.cumsum(torch.tensor([d for _, d in self.cfg.timing.phases()]), 0)
+        self.phase_end_steps = torch.round(ends / self.dt).long().to(self.device)
+        self.total_steps = int(self.phase_end_steps[-1])
+        self.q_ready: torch.Tensor | None = None
+        self.reset()
+
+    def _tcp_offset(self) -> list[float]:
+        from pxr import UsdGeom
+
+        import omni.usd
+
+        stage = omni.usd.get_context().get_stage()
+        prim = stage.GetPrimAtPath("/World/envs/env_0/Robot/gripper/gripperframe")
+        return list(UsdGeom.Xformable(prim).GetLocalTransformation().ExtractTranslation())
+
+    # state -------------------------------------------------------------------------------------------------
+
+    def reset(self):
+        self.step_count = 0
+        self.rest_q = self.robot.data.default_joint_pos.torch[:, self.arm_ids].clone()
+        self.seg_start_pos = torch.zeros(self.num_envs, 3, device=self.device)
+        self.seg_start_q = self.rest_q.clone()
+        self.q_cmd = self.rest_q.clone()
+        self.target_yaw = torch.zeros(self.num_envs, device=self.device)
+        self.die_target = torch.zeros(self.num_envs, 3, device=self.device)
+        self.phase = -1
+        self.log: dict[str, torch.Tensor] = {}
+
+    def tcp_state(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Tool point position (env frame), tool axis and jaw closing direction (world)."""
+        pose = self.robot.data.body_link_pose_w.torch[:, self.gripper_body]
+        quat = pose[:, 3:7]
+        lever = quat_apply(quat, self.tcp_local.expand(self.num_envs, 3))
+        pos = lever + pose[:, :3] - self.env.scene.env_origins
+        # tool axis = wrist_roll axis (pointing toward the jaws), so that turning the jaws keeps the tool vertical
+        axis = self.robot.data.body_link_jacobian_w.torch[:, self.jacobian_body, 3:6, self.arm_ids[4]]
+        axis = axis * torch.sign((axis * lever).sum(-1, keepdim=True))
+        axis = axis / axis.norm(dim=-1, keepdim=True)
+        # the jaw swings about the gripper joint axis, so it closes along (joint axis x tool axis)
+        jaw_jac_body = self.jaw_body - 1 if self.robot.is_fixed_base else self.jaw_body
+        joint_axis = self.robot.data.body_link_jacobian_w.torch[:, jaw_jac_body, 3:6, self.gripper_id]
+        jaw = torch.linalg.cross(joint_axis, axis, dim=-1)
+        return pos, axis, jaw / jaw.norm(dim=-1, keepdim=True)
+
+    def die_state(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Die center (env frame) and yaw [rad]."""
+        pos = self.die.data.root_pos_w.torch - self.env.scene.env_origins
+        x, y, z, w = self.die.data.root_quat_w.torch.unbind(-1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        return pos, yaw
+
+    # control -----------------------------------------------------------------------------------------------
+
+    def ik_step(self, goal_pos: torch.Tensor, goal_yaw: torch.Tensor, orientation_weight: float = 1.0) -> torch.Tensor:
+        """One damped least-squares step toward the tool point goal, tool axis down, jaws at ``goal_yaw``.
+
+        A small ``orientation_weight`` lets the tool tilt when the goal cannot be reached with it vertical.
+        """
+        pos, axis, jaw = self.tcp_state()
+        jac = self.robot.data.body_link_jacobian_w.torch[:, self.jacobian_body][:, :, self.arm_ids].clone()
+        pose = self.robot.data.body_link_pose_w.torch[:, self.gripper_body]
+        lever = quat_apply(pose[:, 3:7], self.tcp_local.expand(self.num_envs, 3))
+        jac[:, :3] += torch.linalg.cross(jac[:, 3:], lever[:, :, None].expand_as(jac[:, 3:]), dim=1)
+        yaw_err = wrap_quarter_turn(goal_yaw - torch.atan2(jaw[:, 1], jaw[:, 0]))
+        ang_err = torch.linalg.cross(axis, self.down.expand_as(axis), dim=-1)
+        ang_err[:, 2] += yaw_err
+        err = torch.cat([goal_pos - pos, orientation_weight * ang_err], dim=-1)
+        jac[:, 3:] *= orientation_weight
+        lam2 = self.cfg.damping**2 * torch.eye(6, device=self.device)
+        dq = (jac.transpose(1, 2) @ torch.linalg.solve(jac @ jac.transpose(1, 2) + lam2, err[:, :, None]))[..., 0]
+        # integrate on the command, not the measured angles, so the PD sag under gravity is taken out
+        self.q_cmd = self.q_cmd + dq.clamp(-self.cfg.max_joint_step, self.cfg.max_joint_step)
+        limits = self.robot.data.soft_joint_pos_limits.torch[:, self.arm_ids]
+        self.q_cmd = torch.maximum(torch.minimum(self.q_cmd, limits[..., 1]), limits[..., 0])
+        return self.q_cmd
+
+    def solve_ready(self, iterations: int = 200) -> torch.Tensor:
+        """Joint angles of the ready pose, solved by stepping the simulation (call before the first episode)."""
+        goal = torch.tensor(self.cfg.ready_pos, device=self.device).expand(self.num_envs, 3)
+        action = torch.zeros(self.num_envs, 6, device=self.device)
+        action[:, self.gripper_id] = self.cfg.gripper_open
+        self.q_cmd = self.robot.data.joint_pos.torch[:, self.arm_ids].clone()
+        for _ in range(iterations):
+            action[:, self.arm_ids] = self.ik_step(goal, torch.zeros(self.num_envs, device=self.device))
+            self.env.step(action)
+        self.q_ready = self.q_cmd.mean(0, keepdim=True).clone()
+        return self.q_ready
+
+    def _phase_of(self, step: int) -> tuple[int, float]:
+        idx = int(torch.searchsorted(self.phase_end_steps, torch.tensor(step, device=self.device), right=True))
+        idx = min(idx, len(self.phase_names) - 1)
+        start = 0 if idx == 0 else int(self.phase_end_steps[idx - 1])
+        length = max(int(self.phase_end_steps[idx]) - start, 1)
+        return idx, (step - start) / length
+
+    def act(self) -> torch.Tensor:
+        """Joint position targets for the current step; call once per ``env.step``."""
+        idx, s = self._phase_of(self.step_count)
+        name = self.phase_names[idx]
+        if idx != self.phase:
+            self._enter(name)
+            self.phase = idx
+        a = smoothstep(torch.tensor(s, device=self.device))
+        action = torch.zeros(self.num_envs, 6, device=self.device)
+        grip = self.cfg.gripper_open
+        cfg = self.cfg
+        if name == "rest":
+            self.q_cmd = self.rest_q.clone()
+            action[:, self.arm_ids] = self.q_cmd
+            grip = cfg.gripper_closed
+        elif name == "to_ready":
+            self.q_cmd = self.seg_start_q + a * (self.q_ready - self.seg_start_q)
+            action[:, self.arm_ids] = self.q_cmd
+            grip = cfg.gripper_closed + a.item() * (cfg.gripper_open - cfg.gripper_closed)
+        elif name in ("to_above_die", "descend", "lift", "to_above_box"):
+            goal = self.seg_start_pos + a * (self.seg_goal_pos - self.seg_start_pos)
+            weight = cfg.transport_orientation_weight if name == "to_above_box" else 1.0
+            action[:, self.arm_ids] = self.ik_step(goal, self.target_yaw, weight)
+            if name in ("lift", "to_above_box"):
+                grip = cfg.gripper_closed
+        elif name == "close":
+            action[:, self.arm_ids] = self.ik_step(self.seg_goal_pos, self.target_yaw)
+            grip = cfg.gripper_open + a.item() * (cfg.gripper_closed - cfg.gripper_open)
+        elif name == "hold_above_box":
+            action[:, self.arm_ids] = self.ik_step(self.seg_goal_pos, self.target_yaw, cfg.transport_orientation_weight)
+            grip = cfg.gripper_closed
+        elif name == "open":
+            action[:, self.arm_ids] = self.ik_step(self.seg_goal_pos, self.target_yaw, cfg.transport_orientation_weight)
+            grip = cfg.gripper_closed + a.item() * (cfg.gripper_open - cfg.gripper_closed)
+        elif name in ("to_rest", "settle"):
+            self.q_cmd = self.seg_start_q + a * (self.rest_q - self.seg_start_q)
+            if name == "settle":
+                self.q_cmd = self.rest_q.clone()
+            action[:, self.arm_ids] = self.q_cmd
+            grip = cfg.gripper_open if name == "to_rest" else cfg.gripper_closed
+        action[:, self.gripper_id] = grip
+        self.step_count += 1
+        return action
+
+    def _enter(self, name: str):
+        """Fix the start and goal of the segment that begins now, and log what the evaluation needs."""
+        pos, _, _ = self.tcp_state()
+        die_pos, die_yaw = self.die_state()
+        self.seg_start_pos = pos.clone()
+        self.seg_start_q = self.q_cmd.clone()
+        box = torch.tensor([BOX_CENTER[0], BOX_CENTER[1]], device=self.device).expand(self.num_envs, 2)
+        if name == "to_above_die":
+            # jaw closing direction once lined up with the die; the shift is applied above the die already so that
+            # the descent is vertical and the jaws do not land on the die
+            _, _, jaw = self.tcp_state()
+            jaw_yaw = torch.atan2(jaw[:, 1], jaw[:, 0])
+            aligned = jaw_yaw + wrap_quarter_turn(die_yaw - jaw_yaw)
+            shift = self.cfg.grasp_lateral * torch.stack([aligned.cos(), aligned.sin(), torch.zeros_like(aligned)], -1)
+            self.die_target = die_pos + shift
+            self.target_yaw = die_yaw.clone()
+            self.seg_goal_pos = self.die_target + torch.tensor([0.0, 0.0, self.cfg.hover_height], device=self.device)
+        elif name == "descend":
+            self.seg_goal_pos = self.die_target + torch.tensor([0.0, 0.0, self.cfg.grasp_offset], device=self.device)
+        elif name == "close":
+            self.log["tcp_err_at_grasp"] = (pos - self.seg_goal_pos).norm(dim=-1)
+            _, axis, jaw = self.tcp_state()
+            self.log["tilt_at_grasp_deg"] = torch.rad2deg(torch.acos((-axis[:, 2]).clamp(-1, 1)))
+            self.log["yaw_err_at_grasp_deg"] = torch.rad2deg(wrap_quarter_turn(self.target_yaw - torch.atan2(jaw[:, 1], jaw[:, 0])))
+            self.log["die_in_tcp"] = die_pos - pos
+            jaw_h = jaw.clone()
+            jaw_h[:, 2] = 0.0
+            jaw_h = jaw_h / jaw_h.norm(dim=-1, keepdim=True)
+            self.log["die_along_jaw"] = ((die_pos - pos) * jaw_h).sum(-1)
+        elif name == "lift":
+            self.seg_goal_pos = pos.clone()
+            self.seg_goal_pos[:, 2] = self.cfg.lift_height
+        elif name == "to_above_box":
+            self.log["die_z_after_lift"] = die_pos[:, 2].clone()
+            self.seg_goal_pos = torch.cat([box, torch.full((self.num_envs, 1), self.cfg.release_height, device=self.device)], -1)
+        elif name == "open":
+            self.log["die_tcp_dist_at_release"] = (die_pos - pos).norm(dim=-1)
+            self.log["tcp_err_at_release"] = (pos - self.seg_goal_pos).norm(dim=-1)
+            self.log["tcp_at_release"] = pos.clone()
+            _, axis, _ = self.tcp_state()
+            self.log["tilt_at_release_deg"] = torch.rad2deg(torch.acos((-axis[:, 2]).clamp(-1, 1)))
+
+
+def die_in_box(env: ManagerBasedRLEnv, margin: float = 0.0) -> torch.Tensor:
+    """Success: the die center is inside the box's inner walls, below the rim, and the die is at rest.
+
+    The die (1.6 cm) fits inside the inner walls when its center is at most (inner half width - margin) from the
+    box center in x and y. Below the rim means the center is lower than the rim top. At rest means a speed below
+    2 cm/s.
+    """
+    die = env.scene["die"]
+    pos = die.data.root_pos_w.torch - env.scene.env_origins
+    inner_half = 0.5 * BOX_SIZE[0] - 0.002
+    dx = (pos[:, 0] - BOX_CENTER[0]).abs()
+    dy = (pos[:, 1] - BOX_CENTER[1]).abs()
+    rim_top = MAT_SIZE[2] + BOX_SIZE[2]
+    inside = (dx < inner_half - margin) & (dy < inner_half - margin) & (pos[:, 2] < rim_top)
+    at_rest = die.data.root_lin_vel_w.torch.norm(dim=-1) < 0.02
+    return inside & at_rest & (pos[:, 2] > MAT_SIZE[2] - 0.5 * DIE_SIZE)
