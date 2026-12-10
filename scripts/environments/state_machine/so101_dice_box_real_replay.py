@@ -202,6 +202,9 @@ def main():
     except Exception as exc:
         # torque may have come on for some motors only; leave all of them off (the arm is still folded)
         print(f"[STOP] 接続に失敗しました: {exc}")
+        if not robot.bus.is_connected:
+            # the port itself could not be opened (for example another program holds it): nothing was sent
+            raise SystemExit("ポートを開けませんでした（ほかのプログラムが使っていないか確かめて）。腕は動かしていません。")
         try:
             robot.bus.disable_torque(num_retry=3)
         finally:
