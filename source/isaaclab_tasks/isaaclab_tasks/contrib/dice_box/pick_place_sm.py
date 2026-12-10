@@ -88,7 +88,12 @@ class PickPlaceCfg:
     transport_orientation_weight: float = 0.1
     """Weight of the tool-down and jaw-yaw errors while carrying the die to the box and releasing it."""
     grasp_quat: tuple[float, float, float, float] | None = None
-    """Gripper body orientation (x, y, z, w; env frame) at the grasp for a die with yaw 0, or None for tool down."""
+    """Gripper body orientation (x, y, z, w; env frame) at the grasp, or None for tool down.
+
+    It is the orientation for a die with yaw 0 straight ahead of the robot. For a die elsewhere, it is turned about
+    the vertical by the die's bearing from the robot base (so that the tilt stays in the arm's plane), then about the
+    tool axis so that the jaws line up with the die faces again.
+    """
     release_quat: tuple[float, float, float, float] | None = None
     """Gripper body orientation (x, y, z, w; env frame) above the box. Used only together with :attr:`grasp_quat`."""
     damping: float = 0.05
@@ -298,10 +303,17 @@ class DiceBoxPickPlace:
             # the descent is vertical and the jaws do not land on the die
             _, _, jaw = self.tcp_state()
             if self.cfg.grasp_quat is not None:
-                # the given grasp orientation is for a die with yaw 0: turn it about the vertical by the die yaw
+                # turn the given orientation with the arm toward the die, then about the tool axis back to the die faces
                 z = torch.tensor([0.0, 0.0, 1.0], device=self.device).expand(self.num_envs, 3)
                 base = torch.tensor(self.cfg.grasp_quat, device=self.device).expand(self.num_envs, 4)
-                self.grasp_goal_quat = quat_mul(quat_from_angle_axis(wrap_quarter_turn(die_yaw), z), base)
+                root = self.robot.data.root_pos_w.torch - self.env.scene.env_origins
+                bearing = torch.atan2(die_pos[:, 1] - root[:, 1], die_pos[:, 0] - root[:, 0])
+                turned = quat_mul(quat_from_angle_axis(bearing, z), base)
+                _, axis_now, _ = self.tcp_state()
+                tool_axis = quat_apply_inverse(quat_now, axis_now)  # points toward the jaws (down)
+                # a turn by -a about the downward tool axis turns the jaws by +a about the vertical
+                spin = quat_from_angle_axis(-wrap_quarter_turn(die_yaw - bearing), tool_axis)
+                self.grasp_goal_quat = quat_mul(turned, spin)
                 self.seg_goal_quat = self.grasp_goal_quat
                 # the jaw closing direction is fixed in the gripper body: take it at the grasp orientation
                 jaw = quat_apply(self.grasp_goal_quat, quat_apply_inverse(quat_now, jaw))

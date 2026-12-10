@@ -93,6 +93,13 @@ parser.add_argument(
     help="Added to shoulder_pan from the ready pose to the release [deg]; eased in on the way out of rest and out on "
     "the way back. Negative turns the arm away from the box.",
 )
+parser.add_argument(
+    "--roll_trim_deg",
+    type=float,
+    default=0.0,
+    help="Added to wrist_roll at the grasp [deg]: eased in on the way above the die, held through the lift, eased "
+    "out on the way to the box. Positive swings the jaws toward the front camera (checked on the real arm).",
+)
 parser.add_argument("--out", type=str, required=True, help="Output folder.")
 parser.add_argument("--seed", type=int, default=0, help="Random seed.")
 add_launcher_args(parser)
@@ -235,6 +242,14 @@ with launch_simulation(env_cfg, args_cli):
         model_frames.append([math.degrees(v) for v in action[0, joint_ids].tolist()])
         phases.append(sm.phase_names[sm.phase])
     print(f"[INFO] scripted run: die in box = {bool(die_in_box(env)[0])}")
+    print(
+        "[INFO] scripted run at the grasp: tool point error %.1f mm, tool tilt %.1f deg, jaw yaw error %.1f deg"
+        % (
+            1000 * float(sm.log["tcp_err_at_grasp"][0]),
+            float(sm.log["tilt_at_grasp_deg"][0]),
+            float(sm.log["yaw_err_at_grasp_deg"][0]),
+        )
+    )
     if args_cli.pan_trim_deg:
         # full trim between the ready pose and the release, eased in and out with the moves from and to rest
         n_ready = phases.count("to_ready")
@@ -252,6 +267,22 @@ with launch_simulation(env_cfg, args_cli):
             else:
                 w = 1.0
             frame[0] += w * args_cli.pan_trim_deg
+    if args_cli.roll_trim_deg:
+        n_in = phases.count("to_above_die")
+        n_out = phases.count("to_above_box")
+        seen = {"to_above_die": 0, "to_above_box": 0}
+        for frame, phase in zip(model_frames, phases):
+            if phase == "to_above_die":
+                seen[phase] += 1
+                w = seen[phase] / n_in
+            elif phase == "to_above_box":
+                seen[phase] += 1
+                w = 1.0 - seen[phase] / n_out
+            elif phase in ("descend", "close", "lift"):
+                w = 1.0
+            else:
+                w = 0.0
+            frame[4] += w * args_cli.roll_trim_deg
 
     above_end = max(i for i, p in enumerate(phases) if p == ("descend" if args_cli.dry_to_grasp else "to_above_die")) + 1
     trajectories = {
@@ -285,6 +316,7 @@ with launch_simulation(env_cfg, args_cli):
             "joint_correction_deg": dict(JOINT_CORRECTION_DEG),
             "release_tcp_above_mat_mm": args_cli.release_mm,
             "pan_trim_deg": args_cli.pan_trim_deg,
+            "roll_trim_deg": args_cli.roll_trim_deg,
             "wrist_from_real_poses": None
             if args_cli.wrist_grasp.lower() == "none"
             else {"grasp": args_cli.wrist_grasp, "box": args_cli.wrist_box},
