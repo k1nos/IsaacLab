@@ -50,6 +50,22 @@ parser.add_argument(
 parser.add_argument(
     "--die_y", type=float, default=0.0, help="Die position the trajectory aims at, lateral (+ toward the front camera) [m]."
 )
+parser.add_argument(
+    "--no_joint_correction",
+    action="store_true",
+    help="Convert with the calibration offsets only, without the measured REAL_JOINT_CORRECTION_DEG.",
+)
+parser.add_argument(
+    "--closed",
+    type=float,
+    default=2.0,
+    help="LeRobot gripper value sent when the model gripper is at its -10 deg limit (the real jaws touch at about 2).",
+)
+parser.add_argument(
+    "--dry_to_grasp",
+    action="store_true",
+    help="Let the dry run descend to the grasp pose with the jaws open and hold there, instead of above the die.",
+)
 parser.add_argument("--out", type=str, required=True, help="Output folder.")
 parser.add_argument("--seed", type=int, default=0, help="Random seed.")
 add_launcher_args(parser)
@@ -86,15 +102,20 @@ calib = json.load(open(args_cli.calibration))
 # conversion -------------------------------------------------------------------------------------------------------
 
 
+JOINT_CORRECTION_DEG: dict[str, float] = {}
+"""Measured model-angle corrections (filled from the task config once Isaac Sim runs)."""
+
+
 def model_deg_to_lerobot(name: str, deg: float) -> float:
     """Model angle [deg] (0 at raw 2047) to the LeRobot value the follower expects."""
     c = calib[name]
     if name == "gripper":
-        deg = max(deg, -10.0)  # the model's gripper stops at -10 deg
+        if deg <= -10.0 + 1e-6:  # the model's closed limit: close the real jaws all the way
+            return args_cli.closed
         raw = deg * MAX_RES / 360.0 + 2047
         return (raw - c["range_min"]) / (c["range_max"] - c["range_min"]) * 100.0
     mid = (c["range_min"] + c["range_max"]) / 2
-    return deg + (2047 - mid) * 360.0 / MAX_RES
+    return deg - JOINT_CORRECTION_DEG.get(name, 0.0) + (2047 - mid) * 360.0 / MAX_RES
 
 
 def lerobot_to_model_deg(name: str, value: float) -> float:
@@ -105,7 +126,7 @@ def lerobot_to_model_deg(name: str, value: float) -> float:
         return max((raw - 2047) * 360.0 / MAX_RES, -10.0)
     mid = (c["range_min"] + c["range_max"]) / 2
     raw = int(value * MAX_RES / 360.0 + mid)
-    return (raw - 2047) * 360.0 / MAX_RES
+    return (raw - 2047) * 360.0 / MAX_RES + JOINT_CORRECTION_DEG.get(name, 0.0)
 
 
 def sample(frames: list[list[float]], t: float) -> list[float]:
@@ -119,17 +140,24 @@ def sample(frames: list[list[float]], t: float) -> list[float]:
 with launch_simulation(env_cfg, args_cli):
     from PIL import Image
 
-    from isaaclab_tasks.contrib.dice_box.dice_box_env_cfg import LEROBOT_TO_MODEL_OFFSET_DEG
+    from isaaclab_tasks.contrib.dice_box.dice_box_env_cfg import (
+        LEROBOT_TO_MODEL_OFFSET_DEG,
+        REAL_JOINT_CORRECTION_DEG,
+    )
     from isaaclab_tasks.contrib.dice_box.pick_place_sm import DiceBoxPickPlace, PickPlaceCfg, die_in_box
 
     # the calibration-based conversion must agree with the offsets the task documents
     for name, offset in LEROBOT_TO_MODEL_OFFSET_DEG.items():
         assert abs(-model_deg_to_lerobot(name, 0.0) - offset) < 0.01, (name, offset)
+    if not args_cli.no_joint_correction:
+        JOINT_CORRECTION_DEG.update(REAL_JOINT_CORRECTION_DEG)
+    print("[EXPORT] joint correction [deg]:", JOINT_CORRECTION_DEG)
 
     env = gym.make(TASK, cfg=env_cfg).unwrapped
     robot, die = env.scene["robot"], env.scene["die"]
     joint_ids = [robot.joint_names.index(n) for n in JOINTS]
     hover = 0.5 * 0.016 + args_cli.dry_clearance + TIP_BELOW_TCP
+
     sm = DiceBoxPickPlace(env, PickPlaceCfg(grasp_offset=args_cli.grasp_offset, hover_height=hover))
 
     def place_die(perturb: bool):
@@ -162,7 +190,7 @@ with launch_simulation(env_cfg, args_cli):
         phases.append(sm.phase_names[sm.phase])
     print(f"[INFO] scripted run: die in box = {bool(die_in_box(env)[0])}")
 
-    above_end = max(i for i, p in enumerate(phases) if p == "to_above_die") + 1
+    above_end = max(i for i, p in enumerate(phases) if p == ("descend" if args_cli.dry_to_grasp else "to_above_die")) + 1
     trajectories = {
         "full": (model_frames, phases),
         "dry": (
@@ -191,6 +219,8 @@ with launch_simulation(env_cfg, args_cli):
             "grasp_offset_m": args_cli.grasp_offset,
             "hover_jaw_tips_above_die_top_m": args_cli.dry_clearance,
             "calibration": args_cli.calibration,
+            "joint_correction_deg": dict(JOINT_CORRECTION_DEG),
+            "gripper_closed": args_cli.closed,
             "max_step_per_frame": max_step,
             "phases": names,
             "frames": lerobot,

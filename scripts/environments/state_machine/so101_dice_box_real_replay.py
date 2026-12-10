@@ -126,9 +126,11 @@ def load_and_check() -> dict:
     calib = json.load(open(args.calibration))
     # the arm values must follow from the model angles with this calibration (the gripper is rate limited)
     worst = 0.0
+    # measured corrections the export applied: model = LeRobot + calibration offset + correction
+    corr = traj.get("joint_correction_deg", {})
     for lr, md in zip(traj["frames"], traj["model_deg"]):
         for k, name in enumerate(JOINTS[:5]):
-            worst = max(worst, abs(lr[k] - model_deg_to_lerobot(calib, name, md[k])))
+            worst = max(worst, abs(lr[k] - model_deg_to_lerobot(calib, name, md[k] - corr.get(name, 0.0))))
     if worst > 0.01:
         raise SystemExit(f"換算が合いません（最大 {worst:.3f}°）。キャリブレーションが書き出したときと違います。")
     frames = traj["frames"]

@@ -127,22 +127,39 @@ gripper (raw 1781, -23 deg) is below the model's -10 deg limit; clamp it to -10 
 simulation. The model's range is kept as is, since a wider one lets the jaws pass into each other.
 """
 
-REAL_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
-    "shoulder_lift": (-108.40, 100.92),
-    "wrist_flex": (-98.29, 107.60),
+REAL_JOINT_CORRECTION_DEG: dict[str, float] = {
+    "shoulder_pan": -6.94,
+    "shoulder_lift": 3.54,
+    "elbow_flex": -0.54,
+    "wrist_flex": -6.67,
+    "wrist_roll": 0.0,
 }
-"""Joint limits widened to the real follower's calibrated ranges (the model allows +-100 and +-95 deg).
+"""Measured corrections [deg] to add to the model angles from :data:`LEROBOT_TO_MODEL_OFFSET_DEG`.
 
-From the calibration file: (range_min - 2047) * 360 / 4095 and (range_max - 2047) * 360 / 4095.
+With the calibration-based offsets alone, the real hand was 3 to 5 cm off where the model put it. On 2026-12-11 the
+fixed-jaw tip of the real follower was touched to 8 known mat points with the leader arm; least squares on these
+four angles brought the tip error from 30.2 mm to 5.8 mm (rms; each angle moved by less than 0.9 deg when one point
+was left out). ``wrist_roll`` is not observable with tip touches and is left at 0.
 """
 
-# Folded rest pose [rad]: the real follower read on 2026-12-10 00:59, converted with the offsets above. wrist_roll was
-# turned to LeRobot 1.7 on 2026-12-10 (from 14.8) so that the folded jaws look straight on the real arm.
+REAL_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
+    "shoulder_lift": (-104.90, 104.50),
+    "wrist_flex": (-104.91, 100.89),
+}
+"""Joint limits set to the real follower's calibrated ranges (the model allows +-100 and +-95 deg).
+
+The calibrated range in LeRobot degrees (+-104.7 and +-102.9 deg) converted to model angles with
+:data:`LEROBOT_TO_MODEL_OFFSET_DEG` plus :data:`REAL_JOINT_CORRECTION_DEG`.
+"""
+
+# Folded rest pose [rad]: the real follower read on 2026-12-10 00:59 (LeRobot -1.19, -103.25, 97.01, -100.22),
+# converted with the offsets and corrections above. wrist_roll was turned to LeRobot 1.7 on 2026-12-10 (from 14.8)
+# so that the folded jaws look straight on the real arm.
 SO101_REST_JOINT_POS: dict[str, float] = {
-    "shoulder_pan": math.radians(8.08),
-    "shoulder_lift": math.radians(-106.99),
-    "elbow_flex": math.radians(86.59),
-    "wrist_flex": math.radians(-95.56),
+    "shoulder_pan": math.radians(1.14),
+    "shoulder_lift": math.radians(-103.45),
+    "elbow_flex": math.radians(86.05),
+    "wrist_flex": math.radians(-102.23),
     "wrist_roll": math.radians(1.66),
     "gripper": math.radians(-10.0),  # real: closed (-20 deg), clipped to the model's limit
 }
