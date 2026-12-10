@@ -136,13 +136,14 @@ REAL_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
 From the calibration file: (range_min - 2047) * 360 / 4095 and (range_max - 2047) * 360 / 4095.
 """
 
-# Folded rest pose [rad]: the real follower read on 2026-12-10 00:59, converted with the offsets above.
+# Folded rest pose [rad]: the real follower read on 2026-12-10 00:59, converted with the offsets above. wrist_roll was
+# turned to LeRobot 1.7 on 2026-12-10 (from 14.8) so that the folded jaws look straight on the real arm.
 SO101_REST_JOINT_POS: dict[str, float] = {
     "shoulder_pan": math.radians(8.08),
     "shoulder_lift": math.radians(-106.99),
     "elbow_flex": math.radians(86.59),
     "wrist_flex": math.radians(-95.56),
-    "wrist_roll": math.radians(14.77),
+    "wrist_roll": math.radians(1.66),
     "gripper": math.radians(-10.0),  # real: closed (-20 deg), clipped to the model's limit
 }
 

@@ -129,6 +129,7 @@ with launch_simulation(env_cfg, args_cli):
     env.reset()
     robot = env.scene["robot"]
     sm = DiceBoxPickPlace(env)
+    q_rest = robot.data.default_joint_pos.torch[0, sm.arm_ids].tolist()
     arm_ids = sm.arm_ids
     q_full = robot.data.default_joint_pos.torch.clone()
 
@@ -211,7 +212,8 @@ with launch_simulation(env_cfg, args_cli):
 
     # assemble the trajectory in LeRobot values (arm) plus the gripper -----------------------------------------------------
     old = json.load(open(args_cli.rest_traj))
-    rest = old["frames"][0][:5]
+    # the folded rest pose of the task (its wrist_roll may differ from the one in the exported trajectory)
+    rest = to_lerobot([math.degrees(v) for v in q_rest])
     ready_end = max(i for i, p in enumerate(old["phases"]) if p == "to_ready")
     ready = old["frames"][ready_end][:4] + [old["frames"][ready_end][4] + roll_delta]
     box = parse(args_cli.box)
