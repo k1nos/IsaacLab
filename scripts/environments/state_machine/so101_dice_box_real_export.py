@@ -44,6 +44,12 @@ parser.add_argument(
     default="/mnt/ai/cache/huggingface/lerobot/calibration/robots/so_follower/so101_follower.json",
     help="LeRobot follower calibration file.",
 )
+parser.add_argument(
+    "--die_x", type=float, default=0.19, help="Die position the trajectory aims at, forward from the robot [m]."
+)
+parser.add_argument(
+    "--die_y", type=float, default=0.0, help="Die position the trajectory aims at, lateral (+ toward the front camera) [m]."
+)
 parser.add_argument("--out", type=str, required=True, help="Output folder.")
 parser.add_argument("--seed", type=int, default=0, help="Random seed.")
 add_launcher_args(parser)
@@ -127,10 +133,10 @@ with launch_simulation(env_cfg, args_cli):
     sm = DiceBoxPickPlace(env, PickPlaceCfg(grasp_offset=args_cli.grasp_offset, hover_height=hover))
 
     def place_die(perturb: bool):
-        """Put the die at the mat center (yaw 0); in envs 1.. add a random placement error."""
+        """Put the die at the aim point (yaw 0); in envs 1.. add a random placement error."""
         pose = die.data.root_pose_w.torch.clone()
         n = env.num_envs
-        center = torch.tensor([0.19, 0.0], device=env.device) + env.scene.env_origins[:, :2]
+        center = torch.tensor([args_cli.die_x, args_cli.die_y], device=env.device) + env.scene.env_origins[:, :2]
         yaw = torch.zeros(n, device=env.device)
         if perturb:
             g = torch.Generator(device=env.device).manual_seed(args_cli.seed)
@@ -181,6 +187,7 @@ with launch_simulation(env_cfg, args_cli):
             "joints": JOINTS,
             "units": "LeRobot values: degrees (use_degrees=True) for the arm, 0-100 for the gripper",
             "die": "mat center (forward 19 cm, lateral 0), faces lined up with the robot",
+            "aim_xy_m": [args_cli.die_x, args_cli.die_y],
             "grasp_offset_m": args_cli.grasp_offset,
             "hover_jaw_tips_above_die_top_m": args_cli.dry_clearance,
             "calibration": args_cli.calibration,
@@ -247,7 +254,7 @@ with launch_simulation(env_cfg, args_cli):
                     "max_die_shift_mm": round(1000 * max_die_shift[1:].max().item(), 1),
                     "failed": [
                         {
-                            "die_offset_mm": [round(1000 * v, 1) for v in (die_xy[i] - torch.tensor([0.19, 0.0], device=env.device)).tolist()],
+                            "die_offset_mm": [round(1000 * v, 1) for v in (die_xy[i] - torch.tensor([args_cli.die_x, args_cli.die_y], device=env.device)).tolist()],
                             "yaw_deg": round(math.degrees(die_yaw[i].item()), 1),
                         }
                         for i in range(1, env.num_envs)
