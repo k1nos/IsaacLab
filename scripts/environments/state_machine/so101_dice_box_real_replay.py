@@ -38,7 +38,13 @@ JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_ro
 MAX_RES = 4095
 
 parser = argparse.ArgumentParser(description="Replay an SO-101 dice-box trajectory on the real follower.")
-parser.add_argument("--kind", choices=["dry", "full"], required=True, help="dry: to 5 cm above the die and back.")
+parser.add_argument(
+    "--kind",
+    choices=["pan_check", "dry", "full"],
+    required=True,
+    help="dry: to 5 cm above the die and back; pan_check: dry plus a pan turn toward the box above the die.",
+)
+parser.add_argument("--pan_check_deg", type=float, default=10.0, help="pan_check: turn toward the box by this [deg].")
 parser.add_argument("--grasp_mm", type=int, default=4, help="Grasp height of the exported trajectory [mm].")
 parser.add_argument("--traj_dir", default="/mnt/ai/robotics/IsaacLab-3.0.0/logs/dice_box/real_demo")
 parser.add_argument("--time_scale", type=float, default=2.0, help="Slow-down factor (2 = half speed).")
@@ -55,6 +61,7 @@ parser.add_argument(
 )
 parser.add_argument("--log_dir", default="/mnt/ai/robotics/lerobot/outputs/real_replay")
 parser.add_argument("--check", action="store_true", help="Check the trajectory only; do not connect.")
+parser.add_argument("--read", action="store_true", help="Read the joints without touching the torque, and compare with frame 0.")
 args = parser.parse_args()
 
 
@@ -73,7 +80,40 @@ def sample(frames: list[list[float]], t: float) -> list[float]:
     return [(1 - a) * x + a * y for x, y in zip(frames[i], frames[j])]
 
 
+def pan_check(dry: dict, full: dict) -> dict:
+    """The dry run, with shoulder_pan alone turned toward the box and back while above the die.
+
+    With the arm folded the gripper sits almost on the pan axis, so the turn is only visible with the arm out.
+    The direction toward the box is taken from the full trajectory.
+    """
+    rest = full["frames"][0]
+    box = next(f for f, p in zip(full["frames"], full["phases"]) if p == "hold_above_box")
+    sign = 1.0 if box[0] > rest[0] else -1.0
+    i = dry["phases"].index("hold_above_die")
+    hover = dry["frames"][i]
+    turn, names = [], []
+    for name, n, a0, a1 in (("pan_turn", 120, 0.0, 1.0), ("pan_hold", 30, 1.0, 1.0), ("pan_back", 120, 1.0, 0.0)):
+        for k in range(n):
+            s = (k + 1) / n
+            a = a0 + (a1 - a0) * (3 * s * s - 2 * s**3)
+            turn.append([hover[0] + sign * args.pan_check_deg * a] + hover[1:])
+            names.append(name)
+    print(
+        f"[CHECK] pan_check: above the die, shoulder_pan {hover[0]:.1f} -> {hover[0] + sign * args.pan_check_deg:.1f}"
+        f"（容器の向き = LeRobot の値が{'増える' if sign > 0 else '減る'}向き）"
+    )
+    frames = dry["frames"][:i] + turn + dry["frames"][i:]
+    phases = dry["phases"][:i] + names + dry["phases"][i:]
+    return dry | {"kind": "pan_check", "frames": frames, "phases": phases, "model_deg": None}
+
+
 def load_and_check() -> dict:
+    if args.kind == "pan_check":
+        load = lambda k: json.load(open(os.path.join(args.traj_dir, f"traj_{k}_grasp{args.grasp_mm}mm.json")))  # noqa: E731
+        traj = pan_check(load("dry"), load("full"))
+        traj["n_steps"] = int(round((len(traj["frames"]) - 1) * args.time_scale)) + 1
+        print(f"[CHECK] pan_check: {traj['n_steps'] / 30:.1f} s at time scale {args.time_scale:g}")
+        return traj
     path = os.path.join(args.traj_dir, f"traj_{args.kind}_grasp{args.grasp_mm}mm.json")
     if not os.path.exists(path):
         raise SystemExit(f"{path} がありません。so101_dice_box_real_export.py を --grasp_offset {args.grasp_mm / 1000} で実行してください。")
@@ -105,9 +145,31 @@ def load_and_check() -> dict:
     return traj
 
 
+def read_only(first: list[float]):
+    """Read the joint positions over the bus only: no configuration is written and the torque is left as it is."""
+    from lerobot.robots.so_follower import SO101FollowerConfig
+    from lerobot.robots.utils import make_robot_from_config
+
+    robot = make_robot_from_config(SO101FollowerConfig(port=args.port, id=args.robot_id, use_degrees=True))
+    robot.bus.connect()
+    try:
+        pos = robot.bus.sync_read("Present_Position")
+        torque = robot.bus.sync_read("Torque_Enable", normalize=False)
+    finally:
+        robot.bus.disconnect(disable_torque=False)
+    print("トルク:", torque)
+    for j, f in zip(JOINTS, first):
+        d = pos[j] - f
+        mark = "" if j == "gripper" or abs(d) <= args.max_start_diff_deg else f"  ← {args.max_start_diff_deg:g}° を超える"
+        print(f"  {j:14s} 今 {pos[j]:8.2f}  最初の姿勢 {f:8.2f}  差 {d:+7.2f}{mark}")
+
+
 def main():
     traj = load_and_check()
     if args.check:
+        return
+    if args.read:
+        read_only(traj["frames"][0])
         return
     if not args.port:
         raise SystemExit("--port か SO101_FOLLOWER_PORT を指定してください。")
