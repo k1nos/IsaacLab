@@ -45,6 +45,7 @@ parser.add_argument("--time_scale", type=float, default=2.0, help="Slow-down fac
 parser.add_argument("--max_step_deg", type=float, default=5.0, help="Largest move per command, arm [deg].")
 parser.add_argument("--max_step_gripper", type=float, default=15.0, help="Largest move per command, gripper [0-100].")
 parser.add_argument("--approach_s", type=float, default=5.0, help="Time to move from the current pose to frame 0 [s].")
+parser.add_argument("--max_start_diff_deg", type=float, default=30.0, help="Refuse to start farther than this from frame 0.")
 parser.add_argument("--max_track_err_deg", type=float, default=20.0, help="Stop if an arm joint lags more than this.")
 parser.add_argument("--port", default=os.environ.get("SO101_FOLLOWER_PORT"), help="Follower serial port.")
 parser.add_argument("--robot_id", default="so101_follower", help="LeRobot calibration id of the follower.")
@@ -114,7 +115,7 @@ def main():
     from lerobot.robots.so_follower import SO101FollowerConfig
     from lerobot.robots.utils import make_robot_from_config
 
-    caps = {f"{j}.pos": args.max_step_deg for j in JOINTS[:5]} | {"gripper.pos": args.max_step_gripper}
+    caps = {j: args.max_step_deg for j in JOINTS[:5]} | {"gripper": args.max_step_gripper}  # keys: motor names
     cfg = SO101FollowerConfig(port=args.port, id=args.robot_id, max_relative_target=caps, use_degrees=True)
     print(f"\n動かす内容: {args.kind}（{traj['n_steps'] / 30:.0f} 秒 + 近づける {args.approach_s:g} 秒）、1 回の上限 {args.max_step_deg}°")
     if input("12V をすぐ抜ける状態ですか？ 始めるなら yes と入力: ").strip() != "yes":
@@ -175,6 +176,11 @@ def main():
         print("今の姿勢:", dict(zip(JOINTS, [round(v, 1) for v in start])))
         n = int(args.approach_s * 30)
         first = traj["frames"][0]
+        far = {j: round(s - f, 1) for j, s, f in zip(JOINTS[:5], start, first) if abs(s - f) > args.max_start_diff_deg}
+        if far:
+            print(f"[STOP] 今の姿勢が折りたたみの姿勢から {args.max_start_diff_deg:g}° 以上離れています: {far}")
+            print("腕を折りたたみの姿勢にしてから、もう一度実行してください。トルクを切って終わります。")
+            return
         approach = [[s + (e - s) * (0.5 - 0.5 * math.cos(math.pi * (k + 1) / n)) for s, e in zip(start, first)] for k in range(n)]
         ok = run(approach, "approach")
         if ok:
