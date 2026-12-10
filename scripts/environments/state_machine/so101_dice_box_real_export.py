@@ -66,6 +66,33 @@ parser.add_argument(
     action="store_true",
     help="Let the dry run descend to the grasp pose with the jaws open and hold there, instead of above the die.",
 )
+parser.add_argument(
+    "--wrist_grasp",
+    type=str,
+    default="-4.09,1.76,35.62,70.47,2.05",
+    help="Real arm pose (LeRobot, 5 joints) whose gripper orientation is used from above the die to the lift; "
+    "default: the grasp of the first real success (2026-12-10). 'none' keeps the tool pointing straight down.",
+)
+parser.add_argument(
+    "--wrist_box",
+    type=str,
+    default="37.76,13.93,-2.42,78.51,2.95",
+    help="Real arm pose (LeRobot, 5 joints) whose gripper orientation is used above the box (same success).",
+)
+parser.add_argument(
+    "--release_mm",
+    type=float,
+    default=72.0,
+    help="Tool point height above the mat when opening over the box [mm]; the first real success released at 69 mm, "
+    "where the wrist could keep the taught orientation (the lift still goes to the task's release height).",
+)
+parser.add_argument(
+    "--pan_trim_deg",
+    type=float,
+    default=0.0,
+    help="Added to shoulder_pan from the ready pose to the release [deg]; eased in on the way out of rest and out on "
+    "the way back. Negative turns the arm away from the box.",
+)
 parser.add_argument("--out", type=str, required=True, help="Output folder.")
 parser.add_argument("--seed", type=int, default=0, help="Random seed.")
 add_launcher_args(parser)
@@ -142,6 +169,7 @@ with launch_simulation(env_cfg, args_cli):
 
     from isaaclab_tasks.contrib.dice_box.dice_box_env_cfg import (
         LEROBOT_TO_MODEL_OFFSET_DEG,
+        MAT_SIZE,
         REAL_JOINT_CORRECTION_DEG,
     )
     from isaaclab_tasks.contrib.dice_box.pick_place_sm import DiceBoxPickPlace, PickPlaceCfg, die_in_box
@@ -158,7 +186,25 @@ with launch_simulation(env_cfg, args_cli):
     joint_ids = [robot.joint_names.index(n) for n in JOINTS]
     hover = 0.5 * 0.016 + args_cli.dry_clearance + TIP_BELOW_TCP
 
-    sm = DiceBoxPickPlace(env, PickPlaceCfg(grasp_offset=args_cli.grasp_offset, hover_height=hover))
+    def gripper_quat(lerobot: str) -> tuple[float, ...]:
+        """Gripper body orientation (x, y, z, w) of a real arm pose given as LeRobot values, by forward kinematics."""
+        q = robot.data.default_joint_pos.torch.clone()
+        for name, value in zip(JOINTS[:5], [float(v) for v in lerobot.split(",")]):
+            q[:, robot.joint_names.index(name)] = math.radians(lerobot_to_model_deg(name, value))
+        robot.write_joint_position_to_sim_index(position=q)
+        robot.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(q))
+        env.sim.forward()
+        env.scene.update(0.0)
+        return tuple(robot.data.body_link_pose_w.torch[0, robot.body_names.index("gripper"), 3:7].tolist())
+
+    pp_cfg = PickPlaceCfg(grasp_offset=args_cli.grasp_offset, hover_height=hover)
+    pp_cfg.release_height = args_cli.release_mm / 1000 + MAT_SIZE[2]
+    if args_cli.wrist_grasp.lower() != "none":
+        env.reset()
+        pp_cfg.grasp_quat = gripper_quat(args_cli.wrist_grasp)
+        pp_cfg.release_quat = gripper_quat(args_cli.wrist_box)
+        print("[EXPORT] gripper orientation at the grasp / above the box (x, y, z, w):", pp_cfg.grasp_quat, pp_cfg.release_quat)
+    sm = DiceBoxPickPlace(env, pp_cfg)
 
     def place_die(perturb: bool):
         """Put the die at the aim point (yaw 0); in envs 1.. add a random placement error."""
@@ -189,6 +235,23 @@ with launch_simulation(env_cfg, args_cli):
         model_frames.append([math.degrees(v) for v in action[0, joint_ids].tolist()])
         phases.append(sm.phase_names[sm.phase])
     print(f"[INFO] scripted run: die in box = {bool(die_in_box(env)[0])}")
+    if args_cli.pan_trim_deg:
+        # full trim between the ready pose and the release, eased in and out with the moves from and to rest
+        n_ready = phases.count("to_ready")
+        n_rest = phases.count("to_rest")
+        seen = {"to_ready": 0, "to_rest": 0}
+        for frame, phase in zip(model_frames, phases):
+            if phase == "to_ready":
+                seen[phase] += 1
+                w = seen[phase] / n_ready
+            elif phase == "to_rest":
+                seen[phase] += 1
+                w = 1.0 - seen[phase] / n_rest
+            elif phase in ("rest", "settle"):
+                w = 0.0
+            else:
+                w = 1.0
+            frame[0] += w * args_cli.pan_trim_deg
 
     above_end = max(i for i, p in enumerate(phases) if p == ("descend" if args_cli.dry_to_grasp else "to_above_die")) + 1
     trajectories = {
@@ -220,6 +283,11 @@ with launch_simulation(env_cfg, args_cli):
             "hover_jaw_tips_above_die_top_m": args_cli.dry_clearance,
             "calibration": args_cli.calibration,
             "joint_correction_deg": dict(JOINT_CORRECTION_DEG),
+            "release_tcp_above_mat_mm": args_cli.release_mm,
+            "pan_trim_deg": args_cli.pan_trim_deg,
+            "wrist_from_real_poses": None
+            if args_cli.wrist_grasp.lower() == "none"
+            else {"grasp": args_cli.wrist_grasp, "box": args_cli.wrist_box},
             "gripper_closed": args_cli.closed,
             "max_step_per_frame": max_step,
             "phases": names,
