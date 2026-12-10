@@ -10,8 +10,8 @@ Run it in the LeRobot environment, in a terminal of your own (it reads the keybo
     source /mnt/ai/robotics/lerobot/env.sh
     python scripts/environments/state_machine/so101_dice_box_real_pose_probe.py
 
-While the follower copies the leader, press Enter to record the follower joints (they are compared with the
-``close`` frame of the sim trajectory), and type ``q`` then Enter to finish. Before ``q``, bring the leader back
+While the follower copies the leader, press Enter (optionally after typing a label) to record the follower joints
+(they are compared with the ``close`` frame of the sim trajectory), and type ``q`` then Enter to finish. Before ``q``, bring the leader back
 to the folded pose: the follower torque is switched off on exit.
 """
 
@@ -69,7 +69,7 @@ follower.connect(calibrate=False)
 
 out = os.path.join(args.out, time.strftime("%Y%m%d-%H%M%S_pose_probe.csv"))
 rows = []
-print("フォロワーがリーダーに合わせて動きます。Enter で記録、q と Enter で終了（先にリーダーを折りたたみの姿勢へ）。")
+print("フォロワーがリーダーに合わせて動きます。Enter で記録（名前を打ってから Enter でも可）、q と Enter で終了（先にリーダーを折りたたみの姿勢へ）。")
 try:
     while True:
         t0 = time.perf_counter()
@@ -80,8 +80,9 @@ try:
                 break
             obs = follower.get_observation()
             present = [round(obs[f"{j}.pos"], 2) for j in JOINTS]
-            rows.append(present)
-            print(f"記録 {len(rows)}:", {j: v for j, v in zip(JOINTS, present)})
+            label = line or "real"
+            rows.append([label] + present)
+            print(f"記録 {len(rows)}（{label}）:", {j: v for j, v in zip(JOINTS, present)})
             print("   sim との差（実機 − sim）:", {j: round(p - r, 1) for j, p, r in zip(JOINTS, present, ref)})
         time.sleep(max(0.0, 1 / 30 - (time.perf_counter() - t0)))
 finally:
@@ -90,7 +91,7 @@ finally:
         w.writerow(["kind"] + JOINTS)
         w.writerow(["sim_close"] + [round(v, 2) for v in ref])
         for r in rows:
-            w.writerow(["real"] + r)
+            w.writerow(r)
     print("保存:", out)
     input("Enter でトルクを切って終了します（腕が落ちないよう支えて）: ")
     follower.disconnect()
