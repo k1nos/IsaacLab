@@ -65,6 +65,10 @@ parser.add_argument("--read", action="store_true", help="Read the joints without
 args = parser.parse_args()
 
 
+class BusFailure(Exception):
+    """The motor bus kept failing; the arm is left holding its last goal."""
+
+
 def model_deg_to_lerobot(calib: dict, name: str, deg: float) -> float:
     c = calib[name]
     if name == "gripper":
@@ -184,7 +188,16 @@ def main():
         print("中止しました。")
         return
     robot = make_robot_from_config(cfg)
-    robot.connect(calibrate=False)
+    try:
+        robot.connect(calibrate=False)
+    except Exception as exc:
+        # torque may have come on for some motors only; leave all of them off (the arm is still folded)
+        print(f"[STOP] 接続に失敗しました: {exc}")
+        try:
+            robot.bus.disable_torque(num_retry=3)
+        finally:
+            robot.bus.disconnect(disable_torque=False)
+        raise SystemExit("トルクを切って終わりました。腕は動かしていません。")
     if not robot.is_calibrated:
         robot.disconnect()
         raise SystemExit("キャリブレーションがありません。中止しました。")
@@ -194,12 +207,21 @@ def main():
     log = csv.writer(open(log_path, "w", newline=""))
     log.writerow(["t", "segment"] + [f"target_{j}" for j in JOINTS] + [f"sent_{j}" for j in JOINTS] + [f"present_{j}" for j in JOINTS])
 
+    def retry(fn, what: str):
+        # the Feetech bus now and then times out on one packet; try again before giving up
+        for attempt in range(3):
+            try:
+                return fn()
+            except (ConnectionError, RuntimeError) as exc:
+                print(f"[WARN] {what} に失敗（{attempt + 1} 回目）: {exc}")
+        raise BusFailure(what)
+
     def present() -> list[float]:
-        obs = robot.get_observation()
+        obs = retry(robot.get_observation, "読み取り")
         return [float(obs[f"{j}.pos"]) for j in JOINTS]
 
     def send(target: list[float]) -> list[float]:
-        sent = robot.send_action({f"{j}.pos": v for j, v in zip(JOINTS, target)})
+        sent = retry(lambda: robot.send_action({f"{j}.pos": v for j, v in zip(JOINTS, target)}), "送信")
         return [float(sent[f"{j}.pos"]) for j in JOINTS]
 
     def run(targets, segment: str) -> bool:
@@ -242,6 +264,7 @@ def main():
         if far:
             print(f"[STOP] 今の姿勢が折りたたみの姿勢から {args.max_start_diff_deg:g}° 以上離れています: {far}")
             print("腕を折りたたみの姿勢にしてから、もう一度実行してください。トルクを切って終わります。")
+            robot.disconnect()
             return
         approach = [[s + (e - s) * (0.5 - 0.5 * math.cos(math.pi * (k + 1) / n)) for s, e in zip(start, first)] for k in range(n)]
         ok = run(approach, "approach")
@@ -256,9 +279,15 @@ def main():
     except KeyboardInterrupt:
         print("\n[STOP] Ctrl+C。その場で保持します。")
         hold_menu()
-    finally:
-        robot.disconnect()
+    except BusFailure as exc:
+        # do not switch the torque off: the motors keep their last goal, so the arm holds instead of dropping
+        print(f"\n[STOP] 通信が 3 回続けて失敗しました（{exc}）。トルクは入れたまま、最後の目標で保持しています。")
+        print("腕を支えてから 12V を抜いてください。")
+        robot.bus.disconnect(disable_torque=False)
         print(f"記録: {log_path}")
+        return
+    robot.disconnect()
+    print(f"記録: {log_path}")
 
 
 if __name__ == "__main__":
