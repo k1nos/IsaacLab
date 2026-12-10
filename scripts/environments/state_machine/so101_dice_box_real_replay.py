@@ -44,6 +44,7 @@ parser.add_argument(
     required=True,
     help="dry: to 5 cm above the die and back; pan_check: dry plus a pan turn toward the box above the die.",
 )
+parser.add_argument("--hover_hold_s", type=float, default=0.0, help="dry/pan_check: extra hold above the die [s, real time].")
 parser.add_argument("--pan_check_deg", type=float, default=10.0, help="pan_check: turn toward the box by this [deg].")
 parser.add_argument("--grasp_mm", type=int, default=4, help="Grasp height of the exported trajectory [mm].")
 parser.add_argument("--traj_dir", default="/mnt/ai/robotics/IsaacLab-3.0.0/logs/dice_box/real_demo")
@@ -170,6 +171,14 @@ def read_only(first: list[float]):
 
 def main():
     traj = load_and_check()
+    if args.hover_hold_s > 0 and "hold_above_die" in traj["phases"]:
+        # hold longer above the die (e.g. to photograph the gripper from above); frames are at the 30 Hz trajectory rate
+        i = traj["phases"].index("hold_above_die")
+        extra = int(round(args.hover_hold_s * 30 / args.time_scale))
+        traj["frames"] = traj["frames"][:i] + [traj["frames"][i]] * extra + traj["frames"][i:]
+        traj["phases"] = traj["phases"][:i] + ["hold_above_die"] * extra + traj["phases"][i:]
+        traj["n_steps"] = int(round((len(traj["frames"]) - 1) * args.time_scale)) + 1
+        print(f"[CHECK] サイコロの上で {args.hover_hold_s:g} 秒長く止まります（全部で {traj['n_steps'] / 30:.0f} 秒）")
     if args.check:
         return
     if args.read:
