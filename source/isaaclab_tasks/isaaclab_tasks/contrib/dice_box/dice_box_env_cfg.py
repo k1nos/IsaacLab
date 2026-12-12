@@ -64,7 +64,9 @@ MAT_SIZE = (0.30, 0.42, 0.003)
 
 MAT_CENTER = (0.19, 0.0)
 
-BOX_SIZE = (0.10, 0.10, 0.05)
+BOX_SIZE = (0.10, 0.10, 0.055)
+"""Box size (x, y, height); the real container is 5.5 cm high (measured 2026-12-11)."""
+
 BOX_CENTER = (0.195, -0.16)
 """Box center: against the mat's left edge, at the middle of the mat front to back (measured from the real
 front camera image on 2026-12-10: 19.5 cm forward, 17.1 cm to the left at the rounded rim)."""
@@ -76,24 +78,24 @@ DIE_MASS = 0.005
 DIE_RANGE = 0.05
 """Half range of the random die position around the mat center, in x and y."""
 
-FRONT_CAM_POS = (0.1613, 0.3254, 0.2599)
+FRONT_CAM_POS = (0.1854, 0.3483, 0.2009)
 """Front camera (lens center) position: tripod on the right side of the table.
 
-Fitted to the real C920 image of 2026-12-10 01:31 from the mat corner and three mat edges (1.9 px rms); the
-tape measure gave 18 cm forward, 35 cm right, 22 cm high.
+Fitted on 2026-12-11 to the real C920 image of 20:28 from the six mat markers p1, p3 to p7 (focal length and
+pose, 2.3 px rms). The tape measure of 2026-12-10 gave 18 cm forward, 35 cm right, 22 cm high. The earlier fit
+from the mat corner and edges (0.1613, 0.3254, 0.2599) put the markers 20 to 65 px off in the real image.
 """
 
-FRONT_CAM_ROT = (-0.007327, 0.869100, -0.494394, 0.013644)
+FRONT_CAM_ROT = (0.000108, 0.843414, -0.537203, 0.008103)
 """Front camera orientation (x, y, z, w) in the ROS camera convention, from the same fit.
 
-It looks almost straight to the left (-Y), about 31 deg down, with about 1 deg of roll.
+It looks almost straight to the left (-Y), about 25 deg down, with about 1 deg of roll.
 """
 
-FRONT_CAM_FOCAL_LENGTH = 20.7
-"""Front camera focal length [mm] for a 20.955 mm aperture (about 54 deg horizontal).
+FRONT_CAM_FOCAL_LENGTH = 18.57
+"""Front camera focal length [mm] for a 20.955 mm aperture (about 59 deg horizontal, 567 px at 640 x 480).
 
-Fitted to a real C920 image at 640 x 480 (six known points, 1-8 px residuals); the spec value (78 deg
-diagonal at 16:9, cropped to 4:3) is about 56 deg.
+From the same fit; the spec value (78 deg diagonal at 16:9, cropped to 4:3) is about 56 deg.
 """
 
 WRIST_CAM_POS = (-0.0018863, 0.0522645, -0.0585318)
