@@ -16,8 +16,10 @@ Safety:
   position (LeRobot ``max_relative_target``).
 * ``--time_scale`` slows the playback down (2 = half speed).
 * The arm first moves slowly from where it is to the first frame (``--approach_s``).
-* If a joint lags its target by more than ``--max_track_err_deg``, or on Ctrl+C, the arm holds where it is and the
-  script asks what to do.
+* The arm is driven through ``so101_safety.py`` (the shared safety rules): when a joint lags its target by more than
+  ``--max_track_err_deg`` the playback waits for it; if it stops catching up, the arm holds (torque on) and the
+  script asks what to do. On Ctrl+C or an error the arm holds and goes home slowly. The torque is switched off only
+  at the folded rest pose.
 
 .. code-block:: bash
 
@@ -30,7 +32,6 @@ Safety:
 import argparse
 import csv
 import json
-import math
 import os
 import time
 
@@ -53,7 +54,7 @@ parser.add_argument("--max_step_deg", type=float, default=5.0, help="Largest mov
 parser.add_argument("--max_step_gripper", type=float, default=15.0, help="Largest move per command, gripper [0-100].")
 parser.add_argument("--approach_s", type=float, default=5.0, help="Time to move from the current pose to frame 0 [s].")
 parser.add_argument("--max_start_diff_deg", type=float, default=30.0, help="Refuse to start farther than this from frame 0.")
-parser.add_argument("--max_track_err_deg", type=float, default=20.0, help="Stop if an arm joint lags more than this.")
+parser.add_argument("--max_track_err_deg", type=float, default=10.0, help="Wait for the arm when a joint lags more than this.")
 parser.add_argument("--port", default=os.environ.get("SO101_FOLLOWER_PORT"), help="Follower serial port.")
 parser.add_argument("--robot_id", default="so101_follower", help="LeRobot calibration id of the follower.")
 parser.add_argument(
@@ -64,10 +65,6 @@ parser.add_argument("--log_dir", default="/mnt/ai/robotics/lerobot/outputs/real_
 parser.add_argument("--check", action="store_true", help="Check the trajectory only; do not connect.")
 parser.add_argument("--read", action="store_true", help="Read the joints without touching the torque, and compare with frame 0.")
 args = parser.parse_args()
-
-
-class BusFailure(Exception):
-    """The motor bus kept failing; the arm is left holding its last goal."""
 
 
 def model_deg_to_lerobot(calib: dict, name: str, deg: float) -> float:
@@ -189,120 +186,59 @@ def main():
     if not args.port:
         raise SystemExit("--port か SO101_FOLLOWER_PORT を指定してください。")
 
-    from lerobot.robots.so_follower import SO101FollowerConfig
-    from lerobot.robots.utils import make_robot_from_config
+    from so101_safety import SafeFollower, Stopped
 
-    caps = {j: args.max_step_deg for j in JOINTS[:5]} | {"gripper": args.max_step_gripper}  # keys: motor names
-    cfg = SO101FollowerConfig(port=args.port, id=args.robot_id, max_relative_target=caps, use_degrees=True)
     print(f"\n動かす内容: {args.kind}（{traj['n_steps'] / 30:.0f} 秒 + 近づける {args.approach_s:g} 秒）、1 回の上限 {args.max_step_deg}°")
     if input("12V をすぐ抜ける状態ですか？ 始めるなら yes と入力: ").strip() != "yes":
         print("中止しました。")
         return
-    robot = make_robot_from_config(cfg)
-    try:
-        robot.connect(calibrate=False)
-    except Exception as exc:
-        # torque may have come on for some motors only; leave all of them off (the arm is still folded)
-        print(f"[STOP] 接続に失敗しました: {exc}")
-        if not robot.bus.is_connected:
-            # the port itself could not be opened (for example another program holds it): nothing was sent
-            raise SystemExit("ポートを開けませんでした（ほかのプログラムが使っていないか確かめて）。腕は動かしていません。")
-        try:
-            robot.bus.disable_torque(num_retry=3)
-        finally:
-            robot.bus.disconnect(disable_torque=False)
-        raise SystemExit("トルクを切って終わりました。腕は動かしていません。")
-    if not robot.is_calibrated:
-        robot.disconnect()
-        raise SystemExit("キャリブレーションがありません。中止しました。")
-
     os.makedirs(args.log_dir, exist_ok=True)
     log_path = os.path.join(args.log_dir, time.strftime(f"%Y%m%d-%H%M%S_{args.kind}_grasp{args.grasp_mm}mm.csv"))
     log = csv.writer(open(log_path, "w", newline=""))
     log.writerow(["t", "segment"] + [f"target_{j}" for j in JOINTS] + [f"sent_{j}" for j in JOINTS] + [f"present_{j}" for j in JOINTS])
+    t0 = time.perf_counter()
 
-    def retry(fn, what: str):
-        # the Feetech bus now and then times out on one packet; try again before giving up
-        for attempt in range(3):
-            try:
-                return fn()
-            except (ConnectionError, RuntimeError) as exc:
-                print(f"[WARN] {what} に失敗（{attempt + 1} 回目）: {exc}")
-        raise BusFailure(what)
+    def logger(segment: str):
+        def on_frame(k, target, sent, now):
+            log.writerow([round(time.perf_counter() - t0, 3), segment] + [round(v, 2) for v in list(target) + sent + now])
 
-    def present() -> list[float]:
-        obs = retry(robot.get_observation, "読み取り")
-        return [float(obs[f"{j}.pos"]) for j in JOINTS]
+        return on_frame
 
-    def send(target: list[float]) -> list[float]:
-        sent = retry(lambda: robot.send_action({f"{j}.pos": v for j, v in zip(JOINTS, target)}), "送信")
-        return [float(sent[f"{j}.pos"]) for j in JOINTS]
-
-    def run(targets, segment: str) -> bool:
-        """Send targets at 30 Hz; False if stopped by a tracking error."""
-        t0 = time.perf_counter()
-        for k, target in enumerate(targets):
-            now = present()
-            err = max(abs(a - b) for a, b in zip(target[:5], now[:5]))
-            if err > args.max_track_err_deg and k > 0:
-                print(f"\n[STOP] 目標と実際の角度の差が {err:.1f}° になりました（{segment}、{k / 30:.1f} 秒）。")
-                send(now)
-                return False
-            sent = send(target)
-            log.writerow([round(time.perf_counter() - t0, 3), segment] + [round(v, 2) for v in target + sent + now])
-            while time.perf_counter() < t0 + (k + 1) / 30:
-                pass
-        return True
-
-    def hold_menu():
-        send(present())
-        frames0 = traj["frames"][0]
-        while True:
-            c = input("r: 折りたたみの姿勢へゆっくり戻す / t: トルクを切る（腕が落ちるので支えて） / h: このまま保持: ").strip()
-            if c == "r":
-                start = present()
-                n = int(args.approach_s * 2 * 30)
-                path = [[s + (e - s) * (0.5 - 0.5 * math.cos(math.pi * (k + 1) / n)) for s, e in zip(start, frames0)] for k in range(n)]
-                run(path, "return")
-            elif c == "t":
-                return
-            elif c == "h":
-                continue
-
-    try:
-        start = present()
+    arm = SafeFollower(
+        args.port,
+        args.robot_id,
+        max_step_deg=args.max_step_deg,
+        max_step_gripper=args.max_step_gripper,
+        wait_err_deg=args.max_track_err_deg,
+    )
+    with arm:  # shared safety rules: on Ctrl+C or an error the arm holds and goes home slowly
+        start = arm.present()
         print("今の姿勢:", dict(zip(JOINTS, [round(v, 1) for v in start])))
-        n = int(args.approach_s * 30)
         first = traj["frames"][0]
         far = {j: round(s - f, 1) for j, s, f in zip(JOINTS[:5], start, first) if abs(s - f) > args.max_start_diff_deg}
         if far:
-            print(f"[STOP] 今の姿勢が折りたたみの姿勢から {args.max_start_diff_deg:g}° 以上離れています: {far}")
-            print("腕を折りたたみの姿勢にしてから、もう一度実行してください。トルクを切って終わります。")
-            robot.disconnect()
+            print(f"[STOP] 今の姿勢が軌道の最初の姿勢から {args.max_start_diff_deg:g}° 以上離れています: {far}")
+            print("先に、待機の姿勢へゆっくり戻します。")
+            arm.go_home("pre")
+            print(f"記録: {log_path}")
             return
-        approach = [[s + (e - s) * (0.5 - 0.5 * math.cos(math.pi * (k + 1) / n)) for s, e in zip(start, first)] for k in range(n)]
-        ok = run(approach, "approach")
-        if ok:
+        try:
+            arm.move_to(first, args.approach_s, "approach", on_frame=logger("approach"))
             frames = traj["frames"]
-            ok = run([sample(frames, k / args.time_scale) for k in range(traj["n_steps"])], args.kind)
-        if ok:
-            print("終わりました。折りたたみの姿勢で保持しています。")
-            input("Enter でトルクを切って終了します（腕が落ちないよう支えて）: ")
-        else:
-            hold_menu()
-    except KeyboardInterrupt:
-        print("\n[STOP] Ctrl+C。その場で保持します。")
-        hold_menu()
-    except BusFailure as exc:
-        # do not switch the torque off: the motors keep their last goal, so the arm holds instead of dropping
-        print(f"\n[STOP] 通信が 3 回続けて失敗しました（{exc}）。トルクは入れたまま、最後の目標で保持しています。")
-        print("腕を支えてから 12V を抜いてください。")
-        robot.bus.disconnect(disable_torque=False)
-        print(f"記録: {log_path}")
-        return
-    robot.disconnect()
+            targets = [sample(frames, k / args.time_scale) for k in range(traj["n_steps"])]
+            arm.follow(targets, args.kind, on_frame=logger(args.kind))
+            print("終わりました。")
+        except Stopped:
+            while True:
+                c = input("r: 待機の姿勢へゆっくり戻す / h: このまま保持して終わる: ").strip()
+                if c == "r":
+                    arm.go_home("return")
+                    break
+                if c == "h":
+                    break
+        if not arm.at_rest():
+            arm.go_home("end")
     print(f"記録: {log_path}")
-
 
 if __name__ == "__main__":
     main()
