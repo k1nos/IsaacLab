@@ -25,8 +25,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-REST = (-0.66, -102.2, 96.66, -99.96, 1.89, 1.56)
-"""Folded rest pose of the follower, read on 2026-12-11 20:28 (LeRobot values)."""
+REST = (-2.33, -102.2, 96.66, -99.96, 1.89, 1.56)
+"""Folded rest pose of the follower (LeRobot values).
+
+Lift, elbow, wrist flex, wrist roll and gripper were read on 2026-12-11 20:28. Pan is straight ahead: the model's 0,
+from the calibration offset (+9.27) and the measured correction (-6.94) of the dice-box task (the arm read -0.66,
+1.7 deg off to the right).
+"""
 
 
 @dataclass

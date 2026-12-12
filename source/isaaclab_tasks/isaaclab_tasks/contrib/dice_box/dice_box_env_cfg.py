@@ -156,9 +156,10 @@ The calibrated range in LeRobot degrees (+-104.7 and +-102.9 deg) converted to m
 
 # Folded rest pose [rad]: the real follower read on 2026-12-10 00:59 (LeRobot -1.19, -103.25, 97.01, -100.22),
 # converted with the offsets and corrections above. wrist_roll was turned to LeRobot 1.7 on 2026-12-10 (from 14.8)
-# so that the folded jaws look straight on the real arm.
+# so that the folded jaws look straight on the real arm. shoulder_pan is straight ahead (0; set on 2026-12-12,
+# from 1.14), the real rest pose's pan of LeRobot -2.33.
 SO101_REST_JOINT_POS: dict[str, float] = {
-    "shoulder_pan": math.radians(1.14),
+    "shoulder_pan": 0.0,
     "shoulder_lift": math.radians(-103.45),
     "elbow_flex": math.radians(86.05),
     "wrist_flex": math.radians(-102.23),
