@@ -69,6 +69,11 @@ parser.add_argument(
     default="/mnt/ai/cache/huggingface/lerobot/calibration/robots/so_follower/so101_follower.json",
     help="LeRobot follower calibration file.",
 )
+parser.add_argument(
+    "--randomize_look",
+    action="store_true",
+    help="Each round, vary the robot's plastic and motor colors (per environment) and the light (all environments).",
+)
 parser.add_argument("--crf", type=int, default=12, help="H.264 quality of the intermediate videos (lower is better).")
 parser.add_argument("--out", type=str, required=True, help="Output folder.")
 parser.add_argument("--seed", type=int, default=0, help="Random seed.")
@@ -190,6 +195,36 @@ with launch_simulation(env_cfg, args_cli):
     sm = DiceBoxPickPlace(env, base_cfg)
     q_ready = sm.solve_ready()
 
+    def randomize_look() -> list[dict]:
+        """New robot colors per environment and a new light for this round; returns what was set, per environment."""
+        from pxr import Gf
+
+        stage = env.sim.stage
+        light = stage.GetPrimAtPath("/World/light")
+        intensity = rng.uniform(400.0, 2500.0)
+        warm = rng.uniform(0.0, 1.0)  # 0: white, 1: warm (like a room lamp)
+        light_color = (1.0, 1.0 - 0.10 * warm, 1.0 - 0.22 * warm)
+        light.GetAttribute("inputs:intensity").Set(intensity)
+        light.GetAttribute("inputs:color").Set(Gf.Vec3f(*light_color))
+        looks = []
+        for i in range(n):
+            gain = rng.uniform(0.45, 1.0)
+            tint = rng.uniform(-1.0, 1.0)  # -1: cool, +1: warm
+            plastic = tuple(min(1.0, gain * (0.92 + 0.05 * tint * k)) for k in (1.0, 0.2, -1.0))
+            motor = rng.uniform(0.02, 0.35)
+            for name in ("material_a_d_printed", "material_a_3d_printed"):
+                shader = stage.GetPrimAtPath(f"/World/envs/env_{i}/Robot/Looks/{name}/Shader")
+                shader.GetAttribute("inputs:diffuse_color_constant").Set(Gf.Vec3f(*plastic))
+            shader = stage.GetPrimAtPath(f"/World/envs/env_{i}/Robot/Looks/material_sts3215/Shader")
+            shader.GetAttribute("inputs:diffuse_color_constant").Set(Gf.Vec3f(motor, motor, motor))
+            looks.append({
+                "plastic": [round(v, 3) for v in plastic],
+                "motor": round(motor, 3),
+                "light_intensity": round(intensity, 1),
+                "light_color": [round(v, 3) for v in light_color],
+            })
+        return looks
+
     def place_die():
         """Random die position and yaw in every environment."""
         x0, x1 = (float(v) for v in args_cli.x_range.split(","))
@@ -224,6 +259,7 @@ with launch_simulation(env_cfg, args_cli):
         env.reset()
         sm.reset()
         die_pose = place_die()
+        looks = randomize_look() if args_cli.randomize_look else [None] * n
         # two steps at rest so that the die settles and the cameras show this round, not the last one
         rest = robot.data.default_joint_pos.torch.clone()
         for _ in range(2):
@@ -280,7 +316,7 @@ with launch_simulation(env_cfg, args_cli):
                     "round": rounds,
                     "env": i,
                     "die_xy_yaw": [round(float(v), 4) for v in die_pose[i]],
-                })
+                } | ({"look": looks[i]} if looks[i] else {}))
                 kept += 1
             else:
                 for cam in CAMERAS:

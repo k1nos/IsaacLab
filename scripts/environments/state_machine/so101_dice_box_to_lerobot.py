@@ -30,7 +30,21 @@ import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 parser = argparse.ArgumentParser(description="Convert recorded SO-101 dice-box demonstrations to a LeRobot dataset.")
-parser.add_argument("--demos", required=True, help="Folder written by so101_dice_box_record.py.")
+parser.add_argument(
+    "--demos",
+    required=True,
+    nargs="+",
+    help="Folders written by so101_dice_box_record.py or so101_dice_box_real_record.py (episodes are concatenated).",
+)
+parser.add_argument(
+    "--front_mask",
+    default="",
+    help="Polygon 'x,y x,y ...' (pixels) painted black in every front image, e.g. where the operator and the leader "
+    "arm show in the real recordings. Use the same polygon when evaluating.",
+)
+parser.add_argument(
+    "--exclude", default="", help="Comma-separated episodes to leave out, as <folder name>/episode_NNNN."
+)
 parser.add_argument("--repo_id", default="local/so101_dice_box_sim", help="Dataset id (stored under HF_HOME/lerobot).")
 parser.add_argument("--real_repo_id", default="local/so101_dice_box", help="Real dataset to copy the features from.")
 parser.add_argument("--max_episodes", type=int, default=0, help="Convert at most this many episodes (0: all).")
@@ -61,6 +75,16 @@ dataset = LeRobotDataset.create(
 )
 
 
+front_mask = None
+if args.front_mask:
+    from PIL import Image, ImageDraw
+
+    canvas = Image.new("L", (640, 480), 0)
+    ImageDraw.Draw(canvas).polygon([tuple(float(v) for v in pt.split(",")) for pt in args.front_mask.split()], fill=1)
+    front_mask = np.array(canvas).astype(bool)
+    print(f"[CONVERT] front mask: {front_mask.mean() * 100:.1f}% of the image painted black")
+
+
 def frames(path: str):
     """RGB frames (H x W x 3, uint8) of a video file."""
     with av.open(path) as container:
@@ -68,7 +92,21 @@ def frames(path: str):
             yield frame.to_ndarray(format="rgb24")
 
 
-episodes = sorted(glob.glob(os.path.join(args.demos, "episode_*.npz")))
+exclude = {e.strip() for e in args.exclude.split(",") if e.strip()}
+episodes = []
+for folder in args.demos:
+    found = sorted(glob.glob(os.path.join(folder, "episode_*.npz")))
+    if not found:
+        raise SystemExit(f"{folder}: no episode_*.npz")
+    for npz in found:
+        key = f"{os.path.basename(os.path.normpath(folder))}/{os.path.basename(npz)[: -len('.npz')]}"
+        if key in exclude:
+            print(f"[CONVERT] leaving out {key}")
+            exclude.discard(key)
+        else:
+            episodes.append(npz)
+if exclude:
+    raise SystemExit(f"--exclude names not found: {sorted(exclude)}")
 if args.max_episodes:
     episodes = episodes[: args.max_episodes]
 t0 = time.time()
@@ -82,7 +120,7 @@ for k, npz in enumerate(episodes):
         dataset.add_frame({
             "observation.state": state[n],
             "action": action[n],
-            "observation.images.front": front,
+            "observation.images.front": front if front_mask is None else np.where(front_mask[..., None], 0, front),
             "observation.images.wrist": wrist,
             "task": task,
         })
