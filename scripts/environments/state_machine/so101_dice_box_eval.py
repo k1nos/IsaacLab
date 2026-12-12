@@ -74,6 +74,15 @@ parser.add_argument(
     help="Comma-separated episodes as place[:policy] (e.g. p1:cam2,p1:real,p2:real); sets --episodes. Without a policy "
     "name the only (or first) policy is used.",
 )
+parser.add_argument(
+    "--end_at_rest",
+    type=float,
+    default=1.0,
+    help="End the episode when the arm, after leaving rest, is back at rest for this long [s] (the demonstrations end "
+    "at rest, and the policy starts the task again from there); 0 runs every episode for --episode_s.",
+)
+parser.add_argument("--leave_deg", type=float, default=20.0, help="Arm counts as having left rest past this [deg].")
+parser.add_argument("--back_deg", type=float, default=10.0, help="Arm counts as back at rest within this [deg].")
 parser.add_argument("--die_yaw_deg", type=float, default=0.0, help="Die yaw used in every episode (recorded).")
 parser.add_argument(
     "--mark",
@@ -202,6 +211,30 @@ def check():
                 cam.disconnect()
 
 
+class BackAtRest:
+    """Tells when the arm, after leaving rest, has been back at rest for a while (wrist_roll and gripper ignored).
+
+    The leader's folded wrist_roll differs from the follower's, so the real demonstrations end at rest with
+    wrist_roll anywhere; pan, lift, elbow and wrist_flex are what tell that the arm is folded.
+    """
+
+    def __init__(self, hold_s: float, leave_deg: float, back_deg: float):
+        self.hold_s, self.leave_deg, self.back_deg = hold_s, leave_deg, back_deg
+        self.left = False
+        self.since = None
+
+    def update(self, t: float, state: np.ndarray) -> bool:
+        d = float(np.abs(np.asarray(state[:4]) - np.array(REST[:4])).max())
+        if d > self.leave_deg:
+            self.left = True
+        if not self.left or d > self.back_deg:
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = t
+        return t - self.since >= self.hold_s
+
+
 def mark():
     """Write the stage reached per episode (as judged by the person watching) into summary.json."""
     path = os.path.join(args.out, "summary.json")
@@ -265,6 +298,8 @@ def main():
                 t0 = time.perf_counter()
                 dt = 1.0 / args.fps
                 k = 0
+                back = BackAtRest(args.end_at_rest, args.leave_deg, args.back_deg)
+                ended = "time"
                 try:
                     while time.perf_counter() - t0 < args.episode_s:
                         tick = time.perf_counter()
@@ -277,6 +312,9 @@ def main():
                         rows.append([k, round(tick - t0, 4), *np.round(state, 3), *np.round(act, 3)])
                         k += 1
                         b_end = float(obs["front"].mean()) if k % 30 == 0 else b_end
+                        if args.end_at_rest > 0 and back.update(tick - t0, state):
+                            ended = "back at rest"
+                            break
                         time.sleep(max(0.0, dt - (time.perf_counter() - tick)))
                 finally:
                     for v in vids.values():
@@ -288,7 +326,7 @@ def main():
                         w.writerows(rows)
                 elapsed = time.perf_counter() - t0
                 b_end = float(obs["front"].mean())
-                log(f"episode {ep}: end, {k} frames in {elapsed:.1f} s ({k / elapsed:.2f} Hz), front brightness {b_end:.1f}")
+                log(f"episode {ep}: end ({ended}), {k} frames in {elapsed:.1f} s ({k / elapsed:.2f} Hz), front brightness {b_end:.1f}")
                 summary["episodes"].append({
                     "episode": ep,
                     "die_at": where,
@@ -298,6 +336,7 @@ def main():
                     "time": time.strftime("%H:%M:%S"),
                     "frames": k,
                     "seconds": round(elapsed, 2),
+                    "ended": ended,
                     "brightness_start": round(b_start, 1),
                     "brightness_end": round(b_end, 1),
                     "stage": None,  # filled in afterwards with --mark
