@@ -91,6 +91,12 @@ parser.add_argument(
     action="store_true",
     help="Each round, vary the robot's plastic and motor colors (per environment) and the light (all environments).",
 )
+parser.add_argument(
+    "--look",
+    type=str,
+    default="",
+    help="JSON look for the robot and the light (see isaaclab_tasks.contrib.dice_box.robot_look), set once.",
+)
 parser.add_argument("--crf", type=int, default=12, help="H.264 quality of the intermediate videos (lower is better).")
 parser.add_argument("--out", type=str, required=True, help="Output folder.")
 parser.add_argument("--seed", type=int, default=0, help="Random seed.")
@@ -227,6 +233,11 @@ with launch_simulation(env_cfg, args_cli):
     base_cfg.release_height = args_cli.release_mm / 1000 + MAT_SIZE[2]
     base_cfg.grasp_quat = gripper_quat(args_cli.wrist_grasp)
     base_cfg.release_quat = gripper_quat(args_cli.wrist_box)
+    if args_cli.look:
+        from isaaclab_tasks.contrib.dice_box.robot_look import apply_look
+
+        apply_look(env.sim.stage, [f"/World/envs/env_{i}" for i in range(n)], json.load(open(args_cli.look)))
+        print(f"[REC] look from {args_cli.look}", flush=True)
     env.reset()
     sm = DiceBoxPickPlace(env, base_cfg)
     q_ready = sm.solve_ready()
@@ -277,6 +288,8 @@ with launch_simulation(env_cfg, args_cli):
 
     meta = {"args": {k: v for k, v in vars(args_cli).items() if isinstance(v, (int, float, str, bool, type(None)))}}
     meta["joint_correction_deg"] = dict(CORRECTION)
+    if args_cli.look:
+        meta["look"] = json.load(open(args_cli.look))
     meta["joints"] = JOINTS
     meta["fps"] = 30
     meta["episodes"] = []
