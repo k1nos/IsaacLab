@@ -61,6 +61,23 @@ parser.add_argument(
     default=58.3,
     help="Model gripper opening [deg]; 58.3 deg with the offset sends the opening checked on the real arm (52.7).",
 )
+parser.add_argument(
+    "--gripper_open_lerobot",
+    type=float,
+    default=None,
+    help="Gripper opening as the real follower's LeRobot value (0-100); overrides --gripper_open_deg. The leader "
+    "arm opened 30 comfortably upright on 2026-12-13.",
+)
+parser.add_argument(
+    "--side_region",
+    type=str,
+    default="",
+    help="'x_max,y_abs_max' [m]: dice nearer the base than x_max and within +-y_abs_max of the center line are "
+    "grasped side on (jaws turned -90 deg more, toward negative wrist_roll), e.g. 0.165,0.04 for marker p1.",
+)
+parser.add_argument(
+    "--side_open_lerobot", type=float, default=20.0, help="Gripper opening (LeRobot 0-100) for side-on grasps."
+)
 parser.add_argument("--wrist_grasp", type=str, default="-4.09,1.76,35.62,70.47,2.05", help="Real grasp pose.")
 parser.add_argument("--wrist_box", type=str, default="37.76,13.93,-2.42,78.51,2.95", help="Real pose above the box.")
 parser.add_argument(
@@ -129,6 +146,13 @@ def model_deg_to_lerobot(name: str, deg: float, closed_below: float = -10.0 + 1e
     return value + (args_cli.pan_trim_deg if name == "shoulder_pan" else 0.0)
 
 
+def lerobot_gripper_to_model_rad(value: float) -> float:
+    """Inverse of the gripper branch of :func:`model_deg_to_lerobot` (above the closed limit)."""
+    c = calib["gripper"]
+    raw = (value - args_cli.gripper_offset) / 100.0 * (c["range_max"] - c["range_min"]) + c["range_min"]
+    return math.radians((raw - 2047) * 360.0 / MAX_RES)
+
+
 def to_lerobot(q: np.ndarray, closed_below: float) -> np.ndarray:
     """Rows of model angles [rad] (envs x 6, JOINTS order) to LeRobot values."""
     deg = np.degrees(q)
@@ -186,7 +210,19 @@ with launch_simulation(env_cfg, args_cli):
     base_cfg = PickPlaceCfg(
         grasp_offset=args_cli.grasp_offset,
         hover_height=0.5 * 0.016 + HOVER_CLEARANCE + TIP_BELOW_TCP,
-        gripper_open=math.radians(args_cli.gripper_open_deg),
+        gripper_open=(
+            lerobot_gripper_to_model_rad(args_cli.gripper_open_lerobot)
+            if args_cli.gripper_open_lerobot is not None
+            else math.radians(args_cli.gripper_open_deg)
+        ),
+    )
+    if args_cli.side_region:
+        base_cfg.side_grasp_region = tuple(float(v) for v in args_cli.side_region.split(","))
+        base_cfg.gripper_open_side = lerobot_gripper_to_model_rad(args_cli.side_open_lerobot)
+    print(
+        f"[REC] gripper open {math.degrees(base_cfg.gripper_open):.1f} deg (model)"
+        + (f", side on {math.degrees(base_cfg.gripper_open_side):.1f} deg in {base_cfg.side_grasp_region}" if args_cli.side_region else ""),
+        flush=True,
     )
     base_cfg.release_height = args_cli.release_mm / 1000 + MAT_SIZE[2]
     base_cfg.grasp_quat = gripper_quat(args_cli.wrist_grasp)
@@ -316,6 +352,7 @@ with launch_simulation(env_cfg, args_cli):
                     "round": rounds,
                     "env": i,
                     "die_xy_yaw": [round(float(v), 4) for v in die_pose[i]],
+                    "side_grasp": bool(sm.side_grasp[i]),
                 } | ({"look": looks[i]} if looks[i] else {}))
                 kept += 1
             else:

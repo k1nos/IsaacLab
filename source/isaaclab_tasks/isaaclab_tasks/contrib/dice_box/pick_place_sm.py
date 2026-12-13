@@ -96,6 +96,19 @@ class PickPlaceCfg:
     """
     release_quat: tuple[float, float, float, float] | None = None
     """Gripper body orientation (x, y, z, w; env frame) above the box. Used only together with :attr:`grasp_quat`."""
+    side_grasp_region: tuple[float, float] | None = None
+    """Dice with x below the first value and |y| below the second (env frame, shoulder_pan axis at the origin, [m])
+    are grasped side on, or None.
+
+    Side on: the jaws are turned a further :attr:`side_grasp_turn` about the tool axis, so they still line up with
+    the die faces. Near the robot base (marker p1) the real arm is taught side on, as the leader's larger jaws do not
+    fit there upright. Used only together with :attr:`grasp_quat`.
+    """
+    side_grasp_turn: float = -math.pi / 2
+    """Extra turn of the jaws about the tool axis for a side-on grasp [rad]; negative keeps the wrist camera mount
+    away from the shoulder (the clearance check gave 78 mm for -80 deg of wrist_roll and 7 to 19 mm for +80)."""
+    gripper_open_side: float | None = None
+    """Gripper target while approaching a die grasped side on [rad]; None uses :attr:`gripper_open`."""
     damping: float = 0.05
     max_joint_step: float = 0.1
 
@@ -156,6 +169,8 @@ class DiceBoxPickPlace:
         self.q_cmd = self.rest_q.clone()
         self.target_yaw = torch.zeros(self.num_envs, device=self.device)
         self.die_target = torch.zeros(self.num_envs, 3, device=self.device)
+        self.open_now = torch.full((self.num_envs,), self.cfg.gripper_open, device=self.device)
+        self.side_grasp = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.goal_quat: torch.Tensor | None = None
         self.seg_start_quat: torch.Tensor | None = None
         self.seg_goal_quat: torch.Tensor | None = None
@@ -242,7 +257,7 @@ class DiceBoxPickPlace:
             self.phase = idx
         a = smoothstep(torch.tensor(s, device=self.device))
         action = torch.zeros(self.num_envs, 6, device=self.device)
-        grip = self.cfg.gripper_open
+        grip = self.open_now
         cfg = self.cfg
         if name == "rest":
             self.q_cmd = self.rest_q.clone()
@@ -251,7 +266,7 @@ class DiceBoxPickPlace:
         elif name == "to_ready":
             self.q_cmd = self.seg_start_q + a * (self.q_ready - self.seg_start_q)
             action[:, self.arm_ids] = self.q_cmd
-            grip = cfg.gripper_closed + a.item() * (cfg.gripper_open - cfg.gripper_closed)
+            grip = cfg.gripper_closed + a.item() * (self.open_now - cfg.gripper_closed)
         elif name in ("to_above_die", "descend", "lift", "to_above_box"):
             goal = self.seg_start_pos + a * (self.seg_goal_pos - self.seg_start_pos)
             weight = cfg.transport_orientation_weight if name == "to_above_box" else 1.0
@@ -267,7 +282,7 @@ class DiceBoxPickPlace:
                 grip = cfg.gripper_closed
         elif name == "close":
             action[:, self.arm_ids] = self.ik_step(self.seg_goal_pos, self.target_yaw)
-            grip = cfg.gripper_open + a.item() * (cfg.gripper_closed - cfg.gripper_open)
+            grip = self.open_now + a.item() * (cfg.gripper_closed - self.open_now)
         elif name == "hold_above_box":
             weight = 1.0 if self.goal_quat is not None else cfg.transport_orientation_weight
             action[:, self.arm_ids] = self.ik_step(self.seg_goal_pos, self.target_yaw, weight)
@@ -275,13 +290,13 @@ class DiceBoxPickPlace:
         elif name == "open":
             weight = 1.0 if self.goal_quat is not None else cfg.transport_orientation_weight
             action[:, self.arm_ids] = self.ik_step(self.seg_goal_pos, self.target_yaw, weight)
-            grip = cfg.gripper_closed + a.item() * (cfg.gripper_open - cfg.gripper_closed)
+            grip = cfg.gripper_closed + a.item() * (self.open_now - cfg.gripper_closed)
         elif name in ("to_rest", "settle"):
             self.q_cmd = self.seg_start_q + a * (self.rest_q - self.seg_start_q)
             if name == "settle":
                 self.q_cmd = self.rest_q.clone()
             action[:, self.arm_ids] = self.q_cmd
-            grip = cfg.gripper_open if name == "to_rest" else cfg.gripper_closed
+            grip = self.open_now if name == "to_rest" else cfg.gripper_closed
         action[:, self.gripper_id] = grip
         self.step_count += 1
         return action
@@ -312,7 +327,17 @@ class DiceBoxPickPlace:
                 _, axis_now, _ = self.tcp_state()
                 tool_axis = quat_apply_inverse(quat_now, axis_now)  # points toward the jaws (down)
                 # a turn by -a about the downward tool axis turns the jaws by +a about the vertical
-                spin = quat_from_angle_axis(-wrap_quarter_turn(die_yaw - bearing), tool_axis)
+                spin_angle = -wrap_quarter_turn(die_yaw - bearing)
+                if self.cfg.side_grasp_region is not None:
+                    rel = die_pos[:, :2]  # env frame: the shoulder_pan axis is at the origin
+                    x_max, y_max = self.cfg.side_grasp_region
+                    self.side_grasp = (rel[:, 0] < x_max) & (rel[:, 1].abs() < y_max)
+                    # this spin turns wrist_roll the other way (checked in simulation on 2026-12-13: adding -90 deg
+                    # here gave wrist_roll +90), so subtract side_grasp_turn to turn wrist_roll by it
+                    spin_angle = spin_angle - torch.where(self.side_grasp, self.cfg.side_grasp_turn, 0.0)
+                    if self.cfg.gripper_open_side is not None:
+                        self.open_now = torch.where(self.side_grasp, self.cfg.gripper_open_side, self.cfg.gripper_open)
+                spin = quat_from_angle_axis(spin_angle, tool_axis)
                 self.grasp_goal_quat = quat_mul(turned, spin)
                 self.seg_goal_quat = self.grasp_goal_quat
                 # the jaw closing direction is fixed in the gripper body: take it at the grasp orientation
